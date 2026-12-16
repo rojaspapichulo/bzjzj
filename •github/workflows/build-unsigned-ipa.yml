@@ -1,0 +1,194 @@
+
+name: Netflix - Compilar iPhone IPA
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Buscar proyecto Xcode
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          base = Path.cwd().resolve()
+
+          projects = sorted(
+              (
+                  p.parent.resolve()
+                  for p in base.rglob("project.pbxproj")
+                  if p.parent.suffix == ".xcodeproj"
+                  and (p.parent.parent / "ThreeOneOSSix" / "Info.plist").is_file()
+                  and not any(
+                      x in {".git", "Pods", "__MACOSX", "docs"}
+                      for x in p.relative_to(base).parts
+                  )
+              ),
+              key=lambda p: (
+                  p.name != "ThreeOneOSSix.xcodeproj",
+                  str(p)
+              )
+          )
+
+          if not projects:
+              raise SystemExit(
+                  "ERROR: No se encontró ThreeOneOSSix.xcodeproj"
+              )
+
+          project = projects[0]
+          root = project.parent.parent
+
+          print("Proyecto:", project)
+          print("Carpeta:", root)
+
+          with open(os.environ["GITHUB_ENV"], "a") as f:
+              f.write(f"ROOT={root}\n")
+              f.write(f"XCODEPROJ={project}\n")
+
+          PY
+
+      - name: Configurar Xcode
+        run: |
+          xcodebuild -version
+
+          test -f "$XCODEPROJ/project.pbxproj"
+
+          xcodebuild -list -project "$XCODEPROJ"
+
+          echo "SCHEME=3106" >> "$GITHUB_ENV"
+
+      - name: Verificar esquema
+        run: |
+          xcodebuild -list -json -project "$XCODEPROJ" \
+            > "$RUNNER_TEMP/schemes.json"
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          with open(os.path.join(
+              os.environ["RUNNER_TEMP"], "schemes.json"
+          )) as f:
+              data = json.load(f)
+
+          schemes = data["project"]["schemes"]
+
+          if "3106" not in schemes:
+              raise SystemExit(
+                  "ERROR: No existe el esquema 3106"
+              )
+
+          print("Esquema 3106 encontrado correctamente.")
+          PY
+
+      - name: Comprobar políticas
+        working-directory: ${{ env.ROOT }}
+        run: |
+          chmod +x Tests/check_strings_alignment.sh
+          bash Tests/run_policy_tests.sh
+
+      - name: Ejecutar pruebas adicionales
+        working-directory: ${{ env.ROOT }}
+        run: |
+          python3 tests/run_product_policy_tests.py
+          python3 tests/run_menu_reload_tests.py
+          python3 -m unittest discover -s tests -p "test_menu_packages.py"
+          python3 tests/run_pairing_policy_tests.py
+          python3 tests/run_sensi_access_tests.py
+          python3 tests/run_license_time_tests.py
+          python3 tests/run_ai_chat_tests.py
+          python3 tests/run_netflix_revision_tests.py
+          node --experimental-default-type=module tests/netflix_ai_tests.mjs
+          python3 -m unittest discover -s tests -p "test_ci_project_discovery.py"
+          python3 -m unittest discover -s tests -p "test_xcode_delivery.py"
+          python3 -m unittest discover -s tests -p "test_interface_revision.py"
+          python3 -m unittest discover -s tests -p "test_direct_activation.py"
+          python3 -m unittest discover -s tests -p "test_merge_integrity.py"
+          python3 tests/run_ios_build_catalog_tests.py
+
+      - name: Descargar biblioteca necesaria
+        working-directory: ${{ env.ROOT }}
+        run: |
+          sh scripts/descargar_idevice.sh
+
+      - name: Compilar aplicación iOS
+        working-directory: ${{ env.ROOT }}
+        run: |
+          set -o pipefail
+
+          mkdir -p "$RUNNER_TEMP/diagnostico"
+
+          xcodebuild \
+            -project "$XCODEPROJ" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$RUNNER_TEMP/diagnostico/build.log"
+
+      - name: Crear archivo IPA
+        working-directory: ${{ env.ROOT }}
+        run: |
+          APP=$(find \
+            "$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos" \
+            -maxdepth 1 -name "*.app" -print -quit)
+
+          if [ -z "$APP" ]; then
+            echo "ERROR: No se encontró el archivo APP"
+            exit 1
+          fi
+
+          VERSION=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleShortVersionString" \
+            "$APP/Info.plist")
+
+          BUILD=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleVersion" \
+            "$APP/Info.plist")
+
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+
+          cd "$RUNNER_TEMP/ipa"
+
+          zip -qry "3106-${VERSION}-unsigned.ipa" Payload
+
+          unzip -t "3106-${VERSION}-unsigned.ipa"
+
+          echo "IPA_PATH=$RUNNER_TEMP/ipa/3106-${VERSION}-unsigned.ipa" >> "$GITHUB_ENV"
+
+          echo "Versión: $VERSION"
+          echo "Build: $BUILD"
+
+      - name: Subir IPA a GitHub
+        uses: actions/upload-artifact@v4
+        with:
+          name: 3106-unsigned-ipa
+          path: ${{ env.IPA_PATH }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Guardar diagnóstico
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnostico-compilacion
+          path: ${{ runner.temp }}/diagnostico/
+          if-no-files-found: ignore
